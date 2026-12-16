@@ -450,14 +450,26 @@ def _bounded_content_window(evidence: tuple[dict[str, Any], ...], workspace_root
         try:
             resolved = Path(raw).resolve(strict=True)
             resolved.relative_to(Path(workspace_root).resolve())
+            digest = hashlib.sha256()
+            window = bytearray()
+            total_bytes = 0
             with resolved.open("rb") as handle:
-                data = handle.read((_READ_WINDOW_CHARS * 4) + 1)
+                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    total_bytes += len(chunk)
+                    room = (_READ_WINDOW_CHARS * 4) + 1 - len(window)
+                    if room > 0:
+                        window.extend(chunk[:room])
         except (OSError, ValueError):
             continue
-        text = data.decode("utf-8", errors="replace")
+        text = bytes(window).decode("utf-8", errors="replace")
         return {
             "content": text[:_READ_WINDOW_CHARS],
-            "content_truncated": len(text) > _READ_WINDOW_CHARS or len(data) > _READ_WINDOW_CHARS * 4,
+            # Full-file hash (same streaming digest workspace.patch compares
+            # against), so governed edits can use optimistic concurrency even
+            # when the returned content window is truncated.
+            "content_sha256": digest.hexdigest(),
+            "content_truncated": len(text) > _READ_WINDOW_CHARS or total_bytes > _READ_WINDOW_CHARS * 4,
             "content_window_chars": min(len(text), _READ_WINDOW_CHARS),
         }
     return None

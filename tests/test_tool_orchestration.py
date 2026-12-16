@@ -357,6 +357,7 @@ def test_workspace_read_returns_bounded_content_window_beyond_snippet(tmp_path: 
     assert receipt.status is ToolReceiptStatus.EXECUTED
     assert "active_phase = LATE_FIELD" in receipt.output["content"]
     assert receipt.output["content_truncated"] is False
+    assert receipt.output["content_sha256"] == hashlib.sha256(target.read_bytes()).hexdigest()
 
 
 def test_workspace_read_content_window_ignores_evidence_path_outside_workspace(tmp_path: Path) -> None:
