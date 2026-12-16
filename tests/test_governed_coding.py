@@ -966,6 +966,52 @@ def test_workspace_patch_rejects_escape_before_preimage_read(tmp_path: Path, mon
     assert outside.read_text(encoding="utf-8") == "must remain"
 
 
+def test_workspace_patch_creates_new_file_with_omitted_expected_hash(tmp_path: Path, monkeypatch) -> None:
+    workspace = _configure_runtime_files(tmp_path, monkeypatch)
+    receipt = _patch_orchestrator().invoke(ToolRequest(
+        operation_id="patch-create",
+        tool_id="workspace.patch",
+        arguments={"path": "created.txt", "content": "hello\nworld\n", "expected_sha256": ""},
+        context=_context(workspace, "modify"),
+    ))
+    assert receipt.status is ToolReceiptStatus.EXECUTED
+    assert receipt.output["created"] is True
+    assert receipt.output["updated"] is False
+    assert receipt.output["before_sha256"] == ""
+    assert receipt.output["sha256"] == hashlib.sha256(b"hello\nworld\n").hexdigest()
+    assert "+hello" in receipt.output["patch"]
+    assert (workspace / "created.txt").read_text(encoding="utf-8") == "hello\nworld\n"
+    assert receipt.evidence[0]["metadata"]["tool_id"] == "workspace.patch"
+
+
+def test_workspace_patch_create_with_expected_hash_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace = _configure_runtime_files(tmp_path, monkeypatch)
+    receipt = _patch_orchestrator().invoke(ToolRequest(
+        operation_id="patch-create-stale",
+        tool_id="workspace.patch",
+        arguments={"path": "created.txt", "content": "hello\n", "expected_sha256": "0" * 64},
+        context=_context(workspace, "modify"),
+    ))
+    assert receipt.status is ToolReceiptStatus.FAILED
+    assert "expected_sha256 must be omitted" in receipt.error_message
+    assert not (workspace / "created.txt").exists()
+
+
+def test_workspace_patch_update_without_expected_hash_fails(tmp_path: Path, monkeypatch) -> None:
+    workspace = _configure_runtime_files(tmp_path, monkeypatch)
+    target = workspace / "existing.txt"
+    target.write_text("before\n", encoding="utf-8")
+    receipt = _patch_orchestrator().invoke(ToolRequest(
+        operation_id="patch-update-no-hash",
+        tool_id="workspace.patch",
+        arguments={"path": "existing.txt", "content": "after\n", "expected_sha256": ""},
+        context=_context(workspace, "modify"),
+    ))
+    assert receipt.status is ToolReceiptStatus.FAILED
+    assert "expected_sha256 is required" in receipt.error_message
+    assert target.read_text(encoding="utf-8") == "before\n"
+
+
 def test_registered_process_catalog_rejects_arbitrary_shell(tmp_path: Path) -> None:
     registry = ToolRegistry()
     registry.register(process_run_registered_spec(), build_process_run_registered_handler())

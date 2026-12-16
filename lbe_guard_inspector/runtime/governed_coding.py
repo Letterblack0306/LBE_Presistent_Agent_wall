@@ -400,6 +400,7 @@ def workspace_patch_spec() -> ToolSpec:
             "relative workspace path",
             "active governance allows the write path",
             "existing target has an exact expected_sha256",
+            "absent target requires omitted expected_sha256 (create-new)",
             "patch is one bounded UTF-8 file replacement",
         ),
         expected_evidence=("before hash", "after hash", "unified diff", "atomic replace"),
@@ -413,18 +414,30 @@ def build_workspace_patch_handler() -> object:
     def handler(request: ToolRequest) -> ToolExecutionResult:
         path = request.arguments["path"]
         content = request.arguments["content"]
-        expected = request.arguments["expected_sha256"]
+        expected = request.arguments.get("expected_sha256")
+        if expected is None:
+            expected = ""
         if not isinstance(path, str) or not path.strip():
             raise ValueError("path must be a non-empty relative path")
         if not isinstance(content, str):
             raise ValueError("content must be a string")
-        if not isinstance(expected, str) or not expected.strip():
-            raise ValueError("expected_sha256 is required for workspace.patch")
+        if not isinstance(expected, str):
+            raise ValueError("expected_sha256 must be a string")
 
         target, relative_to_root = _bounded_workspace_path(request, path)
-        if not target.exists() or not target.is_file() or target.is_symlink():
-            raise ValueError("workspace.patch target must be an existing regular file")
-        before = target.read_text(encoding="utf-8")
+        if target.exists():
+            if not target.is_file() or target.is_symlink():
+                raise ValueError("workspace.patch target must be an existing regular file")
+            before = target.read_text(encoding="utf-8")
+        else:
+            # Create-new patch: an absent target with an omitted/empty
+            # expected hash is created through the same governed write
+            # handler (which re-enforces policy, bounds, and the race
+            # where the target appears first). A non-empty expected hash
+            # for a missing target is a stale precondition, not a create.
+            if expected.strip():
+                raise ValueError("expected_sha256 must be omitted when creating a new file")
+            before = ""
         diff = "".join(difflib.unified_diff(
             before.splitlines(keepends=True),
             content.splitlines(keepends=True),
@@ -438,6 +451,10 @@ def build_workspace_patch_handler() -> object:
             context=request.context,
         ))
         output = dict(result.output)
+        if output.get("before_sha256") is None:
+            # Create-new: report the absent preimage as an empty hash so
+            # patch consumers see a uniform string field.
+            output["before_sha256"] = ""
         output["patch"] = diff
         evidence = tuple(dict(item) for item in result.evidence)
         if evidence:
