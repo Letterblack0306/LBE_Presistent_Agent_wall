@@ -388,7 +388,15 @@ def gemini_factory(config: ProviderConfig) -> ProviderHandle:
         provider_id="gemini",
         endpoint=config.endpoint,
     )
-    if family is not ProviderProtocolFamily.GEMINI_GENERATE_CONTENT:
+    if family is ProviderProtocolFamily.GEMINI_GENERATE_CONTENT:
+        backend: ReasoningBackend = GeminiReasoningBackend(config=config)
+    elif family is ProviderProtocolFamily.OPENAI_COMPATIBLE_CHAT:
+        # Gemini's OpenAI-compatible surface (for example
+        # /v1beta/openai/chat/completions) is supported by the same native-LBE
+        # governed coding transport. Provider health and non-coding turns must
+        # select by configured protocol family, not reject a working endpoint.
+        backend = ToolAwareOpenAICompatibleReasoningBackend(config=config)
+    else:
         raise ValueError(
             "native-lbe reasoning transport is not implemented for "
             f"gemini protocol {family.value}: {evidence}"
@@ -396,7 +404,7 @@ def gemini_factory(config: ProviderConfig) -> ProviderHandle:
     return _handle(
         "gemini",
         config,
-        GeminiReasoningBackend(config=config),
+        backend,
         engine_id=NATIVE_LBE_ENGINE_ID,
     )
 

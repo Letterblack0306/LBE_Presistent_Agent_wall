@@ -569,6 +569,22 @@ def test_provider_registry_import_and_native_build_do_not_require_cline():
     assert result.returncode == 0, result.stderr or result.stdout
 
 
+def test_gemini_openai_compatible_endpoint_uses_native_lbe_governed_coding_backend():
+    handle = default_provider_registry().build(
+        provider_id="gemini",
+        config=ProviderConfig(
+            endpoint="https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            model="gemini-3-flash-preview",
+            timeout_seconds=30,
+            api_key="test-key",
+        ),
+    )
+
+    assert handle.engine_id == NATIVE_LBE_ENGINE_ID
+    assert isinstance(handle.backend, ToolAwareOpenAICompatibleReasoningBackend)
+    assert handle.descriptor.protocol_family is ProviderProtocolFamily.OPENAI_COMPATIBLE_CHAT
+
+
 def test_binding_records_keep_engine_provider_identity_explicit():
     binding = EngineProviderBinding(
         engine_id="cline",

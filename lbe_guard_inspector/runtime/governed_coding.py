@@ -1975,17 +1975,24 @@ def _tool_id_for_provider_name(name: str, specs: tuple[ToolSpec, ...]) -> str:
 
 
 def _assistant_tool_message(text: str, calls: tuple[NormalizedModelEvent, ...]) -> dict[str, object]:
+    tool_calls: list[dict[str, object]] = []
+    for event in calls:
+        call: dict[str, object] = {
+            "id": event.provider_tool_call_id,
+            "type": "function",
+            "function": {"name": event.tool_name, "arguments": json.dumps(dict(event.tool_arguments or {}), ensure_ascii=False, sort_keys=True)},
+        }
+        extra_content = (event.metadata or {}).get("extra_content")
+        if isinstance(extra_content, Mapping) and extra_content:
+            call["extra_content"] = dict(extra_content)
+        thought_signature = (event.metadata or {}).get("thought_signature")
+        if isinstance(thought_signature, str) and thought_signature.strip():
+            call["thought_signature"] = thought_signature
+        tool_calls.append(call)
     return {
         "role": "assistant",
         "content": text or None,
-        "tool_calls": [
-            {
-                "id": event.provider_tool_call_id,
-                "type": "function",
-                "function": {"name": event.tool_name, "arguments": json.dumps(dict(event.tool_arguments or {}), ensure_ascii=False, sort_keys=True)},
-            }
-            for event in calls
-        ],
+        "tool_calls": tool_calls,
     }
 
 

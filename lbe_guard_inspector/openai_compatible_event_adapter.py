@@ -288,6 +288,7 @@ class OpenAICompatibleEventAdapter:
                     lbe_call_id=lbe_call_id,
                     tool_name=tool_name,
                     tool_arguments=arguments,
+                    metadata=_provider_tool_call_metadata(raw_call),
                 ),
             ))
         return tuple(events)
@@ -316,6 +317,20 @@ def _usage(value: Any) -> Mapping[str, int] | None:
         return None
     normalized = {str(key): item for key, item in value.items() if isinstance(item, int) and not isinstance(item, bool) and item >= 0}
     return normalized or None
+
+
+def _provider_tool_call_metadata(raw_call: Mapping[str, Any]) -> dict[str, Any]:
+    """Preserve provider replay metadata required on a continuation request.
+
+    Gemini 3 on the OpenAI-compatible surface returns ``extra_content.google``
+    ``thought_signature`` on function calls and rejects any continuation that
+    omits it. Carry the provider-owned field verbatim; authority and identity
+    remain in the normalized LBE fields.
+    """
+    extra_content = raw_call.get("extra_content")
+    if isinstance(extra_content, Mapping) and extra_content:
+        return {"extra_content": dict(extra_content)}
+    return {}
 
 
 def _tool_arguments(value: Any) -> Mapping[str, Any]:

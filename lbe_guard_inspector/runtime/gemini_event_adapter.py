@@ -185,6 +185,12 @@ class GeminiGenerateContentEventAdapter:
                 "lbe_call_id",
             )
             tool_seen = True
+            part_metadata: dict[str, Any] = {}
+            thought_signature = part.get("thoughtSignature")
+            if isinstance(thought_signature, str) and thought_signature.strip():
+                # Gemini 3 requires the model's own thoughtSignature to be
+                # replayed on the functionCall part in the next request.
+                part_metadata["thought_signature"] = thought_signature
             events.extend(
                 (
                     self._event(
@@ -202,6 +208,7 @@ class GeminiGenerateContentEventAdapter:
                         lbe_call_id=lbe_call_id,
                         tool_name=tool_name,
                         tool_arguments=dict(arguments),
+                        metadata=part_metadata,
                     ),
                 )
             )
@@ -391,15 +398,17 @@ def _gemini_contents(
                 call_id = _required_text(raw_call.get("id"), "tool call id")
                 name = _required_text(function.get("name"), "tool name")
                 tool_names[call_id] = name
-                parts.append(
-                    {
-                        "functionCall": {
-                            "id": call_id,
-                            "name": name,
-                            "args": dict(arguments),
-                        }
+                replay_part: dict[str, Any] = {
+                    "functionCall": {
+                        "id": call_id,
+                        "name": name,
+                        "args": dict(arguments),
                     }
-                )
+                }
+                thought_signature = raw_call.get("thought_signature")
+                if isinstance(thought_signature, str) and thought_signature.strip():
+                    replay_part["thoughtSignature"] = thought_signature
+                parts.append(replay_part)
             append("model", parts)
             continue
 

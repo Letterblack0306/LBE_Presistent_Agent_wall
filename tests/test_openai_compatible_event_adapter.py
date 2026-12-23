@@ -226,3 +226,52 @@ def test_complete_sends_only_explicitly_declared_lbe_tool_schema() -> None:
     assert transport.requests[0]["payload"]["tools"] == [
         {"type": "function", "function": {"name": "lbe_0_workspace_read", "parameters": {"type": "object"}}}
     ]
+
+
+def test_complete_preserves_provider_extra_content_for_tool_continuation() -> None:
+    """Regression: Gemini 3 OpenAI-compatible tool calls carry an opaque
+    extra_content.google.thought_signature that must be echoed on the next request,
+    otherwise the provider rejects the continuation with HTTP 400."""
+    thought_signature = "opaque-gemini-thought-signature"
+    events = _adapter({
+        "id": "chatcmpl-gemini",
+        "choices": [{
+            "message": {"content": None, "tool_calls": [{
+                "id": "provider-call-1",
+                "type": "function",
+                "function": {"name": "lbe_0_workspace_read", "arguments": '{"path":"hello.txt"}'},
+                "extra_content": {"google": {"thought_signature": thought_signature}},
+            }]},
+            "finish_reason": "tool_calls",
+        }],
+    }).complete(
+        messages=({"role": "user", "content": "read hello.txt"},),
+        lbe_call_id_for_provider_tool_call=lambda _: "lbe-call-1",
+    )
+
+    completed = next(
+        event for event in events
+        if event.event_type is ModelEventType.TOOL_CALL_COMPLETED
+    )
+    assert completed.metadata["extra_content"] == {
+        "google": {"thought_signature": thought_signature}
+    }
+
+    from lbe_guard_inspector.runtime.governed_coding import _assistant_tool_message
+
+    message = _assistant_tool_message("", (completed,))
+    assert message["tool_calls"][0]["extra_content"] == {
+        "google": {"thought_signature": thought_signature}
+    }
+
+
+def test_tool_event_without_extra_content_omits_replay_metadata() -> None:
+    events = _adapter(_response_with_tool_call()).complete(
+        messages=({"role": "user", "content": "read"},),
+        lbe_call_id_for_provider_tool_call=lambda _: "lbe-call-1",
+    )
+    completed = next(
+        event for event in events
+        if event.event_type is ModelEventType.TOOL_CALL_COMPLETED
+    )
+    assert "extra_content" not in completed.metadata

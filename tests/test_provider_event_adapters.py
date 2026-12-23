@@ -188,7 +188,8 @@ def test_gemini_generate_content_adapter_preserves_function_call_id():
                                         "id": "call-123",
                                         "name": "lbe_0_workspace_read",
                                         "args": {"path": "README.md"},
-                                    }
+                                    },
+                                    "thoughtSignature": "sig-1",
                                 }
                             ],
                         },
@@ -254,6 +255,7 @@ def test_gemini_generate_content_adapter_preserves_function_call_id():
     assert call.lbe_call_id == "lbe-call-123"
     assert call.tool_name == "lbe_0_workspace_read"
     assert call.tool_arguments == {"path": "README.md"}
+    assert call.metadata["thought_signature"] == "sig-1"
     assert events[-1].event_type is ModelEventType.TURN_REQUIRES_TOOL
 
     continuation = adapter.complete(
@@ -271,6 +273,7 @@ def test_gemini_generate_content_adapter_preserves_function_call_id():
                             "name": "lbe_0_workspace_read",
                             "arguments": json.dumps({"path": "README.md"}),
                         },
+                        "thought_signature": "sig-1",
                     }
                 ],
             },
@@ -303,6 +306,10 @@ def test_gemini_generate_content_adapter_preserves_function_call_id():
         if "functionCall" in part
     )
     assert function_call["id"] == "call-123"
+    replay_part = next(
+        part for part in model_message["parts"] if "functionCall" in part
+    )
+    assert replay_part["thoughtSignature"] == "sig-1"
     response_message = second_payload["contents"][-1]
     function_response = response_message["parts"][0]["functionResponse"]
     assert function_response["id"] == "call-123"

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import threading
 import json
-from typing import Any
+from typing import Any, Mapping
 from uuid import uuid4
 
 from .agent_integration import AgentMode, AgentRequestEnvelope, GovernedAgentGateway
@@ -153,17 +153,24 @@ class NonStreamingProviderTurnRuntime:
                 lbe_call_id=lbe_call_id,
             )
             continuation = continuation_from_receipt(provider_tool_call_id=provider_call_id, lbe_call_id=lbe_call_id, receipt=receipt)
+            assistant_call: dict[str, object] = {
+                "id": provider_call_id,
+                "type": "function",
+                "function": {
+                    "name": continuation.tool_name,
+                    "arguments": json.dumps(dict(event.tool_arguments), ensure_ascii=False, sort_keys=True),
+                },
+            }
+            extra_content = (event.metadata or {}).get("extra_content")
+            if isinstance(extra_content, Mapping) and extra_content:
+                assistant_call["extra_content"] = dict(extra_content)
+            thought_signature = (event.metadata or {}).get("thought_signature")
+            if isinstance(thought_signature, str) and thought_signature.strip():
+                assistant_call["thought_signature"] = thought_signature
             continuations.append({
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [{
-                    "id": provider_call_id,
-                    "type": "function",
-                    "function": {
-                        "name": continuation.tool_name,
-                        "arguments": json.dumps(dict(event.tool_arguments), ensure_ascii=False, sort_keys=True),
-                    },
-                }],
+                "tool_calls": [assistant_call],
             })
             continuations.append({
                 "role": "tool",

@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import subprocess
 from typing import Any, Iterable, Mapping
+import urllib.error
+import urllib.request
 
 from ..reasoning_provider import ProviderConfig
 from ..session_memory_runtime import SessionMemoryRuntimeBridge
@@ -25,6 +27,7 @@ from .tool_orchestration import (
     ToolHandler,
     ToolNetworkBehavior,
     ToolRegistry,
+    ToolRequest,
     ToolRiskClass,
     ToolSpec,
 )
@@ -238,23 +241,155 @@ def birdeye_mcp_tool_spec(tool: str) -> ToolSpec:
     )
 
 
+DEFAULT_ORACLE_BIRDEYE_MCP_URL = "http://10.77.0.1:18880/mcp"
+_DEFAULT_LOCAL_BIRDEYE_SERVER = r"C:\MCP Local\Letterblack_BirdEye\mcp_server.py"
+_ACCEPTED_BIRDEYE_SERVER_NAMES = frozenset({"birdeye", "letterblack-birdeye"})
+
+
+def _parse_mcp_http_payload(raw_body: str, content_type: str) -> dict[str, Any]:
+    text = raw_body.strip()
+    if not text:
+        raise ValueError("BirdEye HTTP MCP returned an empty response body")
+    if "text/event-stream" in content_type.lower() or text.startswith("event:") or text.startswith("data:"):
+        data_lines = [
+            line[5:].strip()
+            for line in text.splitlines()
+            if line.startswith("data:") and line[5:].strip()
+        ]
+        if not data_lines:
+            raise ValueError("BirdEye HTTP MCP SSE stream contained no data frames")
+        parsed = json.loads(data_lines[-1])
+    else:
+        parsed = json.loads(text)
+    if not isinstance(parsed, dict):
+        raise ValueError("BirdEye HTTP MCP response must be a JSON object")
+    return parsed
+
+
+def _post_birdeye_http_jsonrpc(
+    url: str,
+    message: dict[str, Any],
+    *,
+    token: str | None,
+    session_id: str | None,
+    timeout_seconds: float = 30.0,
+) -> tuple[dict[str, Any], str | None]:
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    if session_id:
+        headers["Mcp-Session-Id"] = session_id
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(message, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            next_session = resp.headers.get("Mcp-Session-Id") or resp.headers.get("mcp-session-id") or session_id
+            content_type = resp.headers.get("Content-Type", "application/json")
+            return _parse_mcp_http_payload(raw, content_type), next_session
+    except urllib.error.HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise PermissionError(
+                f"BirdEye HTTP MCP authentication required (HTTP {exc.code}) at {url}; "
+                "configure LBE_BIRDEYE_TOKEN or BREW_BIRDEYE_TOKEN."
+            ) from exc
+        detail = exc.read().decode("utf-8", errors="replace")[:200] if hasattr(exc, "read") else str(exc)
+        raise RuntimeError(f"BirdEye HTTP MCP returned HTTP {exc.code} at {url}: {detail}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuntimeError(f"BirdEye HTTP MCP unreachable at {url}: {exc}") from exc
+
+
+def _invoke_birdeye_http_mcp(
+    url: str,
+    tool_name: str,
+    arguments: Mapping[str, Any],
+) -> ToolExecutionResult:
+    token = (
+        os.environ.get("LBE_BIRDEYE_TOKEN", "").strip()
+        or os.environ.get("BREW_BIRDEYE_TOKEN", "").strip()
+        or None
+    )
+    init_resp, session_id = _post_birdeye_http_jsonrpc(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "lbe-guard-inspector", "version": "2.0.3"},
+            },
+        },
+        token=token,
+        session_id=None,
+    )
+    server_name = str(init_resp.get("result", {}).get("serverInfo", {}).get("name") or "").strip().lower()
+    if server_name and server_name not in _ACCEPTED_BIRDEYE_SERVER_NAMES:
+        raise ValueError(f"BirdEye MCP server identity mismatch: {server_name}")
+    call_resp, _ = _post_birdeye_http_jsonrpc(
+        url,
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": tool_name, "arguments": dict(arguments)},
+        },
+        token=token,
+        session_id=session_id,
+    )
+    if "error" in call_resp and call_resp["error"]:
+        raise RuntimeError(f"BirdEye HTTP MCP error: {call_resp['error']}")
+    content = call_resp.get("result", {}).get("content", [])
+    text = next((item.get("text") for item in content if isinstance(item, dict) and item.get("type") == "text"), None)
+    if not isinstance(text, str):
+        raise ValueError("BirdEye HTTP MCP tools/call omitted text content")
+    payload = json.loads(text)
+    if not isinstance(payload, dict):
+        raise ValueError("BirdEye HTTP MCP result must be an object")
+    evidence = tuple(dict(item) for item in payload.get("evidence", []) if isinstance(item, dict))
+    return ToolExecutionResult(output=payload, evidence=evidence)
+
+
 def build_birdeye_mcp_handler(tool: str) -> ToolHandler:
-    """Adapt one installed BirdEye stdio tool behind the LBE handler boundary."""
+    """Adapt one BirdEye MCP tool behind the LBE handler boundary.
+
+    Prefers Oracle's canonical streamable-HTTP BirdEye MCP when LBE_BIRDEYE_MCP_URL is set
+    or when no local stdio BirdEye server file is installed; uses local stdio only when
+    explicitly configured via LBE_BIRDEYE_MCP_SERVER or when the legacy local file exists.
+    """
     normalized = str(tool).strip()
     if not normalized:
         raise ValueError("BirdEye MCP tool must be non-empty")
 
     def handler(request: ToolRequest) -> ToolExecutionResult:
-        arguments = request.arguments["arguments"]
+        if "arguments" in request.arguments:
+            arguments = request.arguments["arguments"]
+        else:
+            arguments = request.arguments
         if not isinstance(arguments, Mapping):
             raise ValueError("BirdEye MCP arguments must be an object")
-        server = Path(os.environ.get(
-            "LBE_BIRDEYE_MCP_SERVER",
-            r"C:\MCP Local\Letterblack_BirdEye\mcp_server.py",
-        ))
+        configured_url = os.environ.get("LBE_BIRDEYE_MCP_URL", "").strip()
+        configured_server = os.environ.get("LBE_BIRDEYE_MCP_SERVER", "").strip()
+        if configured_url:
+            return _invoke_birdeye_http_mcp(configured_url, normalized, arguments)
+        if not configured_server and not Path(_DEFAULT_LOCAL_BIRDEYE_SERVER).is_file():
+            return _invoke_birdeye_http_mcp(DEFAULT_ORACLE_BIRDEYE_MCP_URL, normalized, arguments)
+        server = Path(configured_server or _DEFAULT_LOCAL_BIRDEYE_SERVER)
         python = os.environ.get("LBE_BIRDEYE_MCP_PYTHON", "python")
         if not server.is_file():
-            raise FileNotFoundError(f"BirdEye MCP server is unavailable: {server}")
+            raise FileNotFoundError(
+                f"BirdEye MCP server is unavailable: {server}. "
+                "Set LBE_BIRDEYE_MCP_URL to Oracle BirdEye HTTP MCP (e.g. http://10.77.0.1:18880/mcp) "
+                "or set LBE_BIRDEYE_MCP_SERVER (and LBE_BIRDEYE_MCP_PYTHON if needed) to a valid stdio mcp_server.py."
+            )
         request_message = lambda identifier, method, params: {
             "jsonrpc": "2.0", "id": identifier, "method": method, "params": params,
         }
@@ -270,20 +405,25 @@ def build_birdeye_mcp_handler(tool: str) -> ToolHandler:
             request_message(4, "shutdown", {}),
         ]
         encoded = "\n".join(json.dumps(message, ensure_ascii=False) for message in messages) + "\n"
-        completed = subprocess.run(
-            [python, str(server), "--stdio"],
-            cwd=str(server.parent),
-            input=encoded,
-            text=True,
-            errors="replace",
-            capture_output=True,
-            check=False,
-        )
+        try:
+            completed = subprocess.run(
+                [python, str(server), "--stdio"],
+                cwd=str(server.parent),
+                input=encoded,
+                text=True,
+                errors="replace",
+                capture_output=True,
+                check=False,
+                timeout=60.0,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError("BirdEye MCP timed out after 60 seconds") from exc
         if completed.returncode != 0:
             raise RuntimeError(f"BirdEye MCP exited unsuccessfully: {completed.returncode}")
         responses = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
         initialize = next((item for item in responses if item.get("id") == 1), None)
-        if initialize is None or initialize.get("result", {}).get("serverInfo", {}).get("name") != "birdeye":
+        server_name = str((initialize or {}).get("result", {}).get("serverInfo", {}).get("name") or "").strip().lower()
+        if initialize is None or server_name not in _ACCEPTED_BIRDEYE_SERVER_NAMES:
             raise ValueError("BirdEye MCP server identity mismatch")
         tools = next((item for item in responses if item.get("id") == 2), {}).get("result", {}).get("tools", [])
         if not any(item.get("name") == normalized for item in tools):
